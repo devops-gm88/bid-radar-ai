@@ -1,0 +1,114 @@
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    container_name: bid-radar-ai-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-bidradar}
+      POSTGRES_USER: ${POSTGRES_USER:-bidradar}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-not-for-production}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bidradar} -d ${POSTGRES_DB:-bidradar}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    container_name: bid-radar-ai-redis
+    restart: unless-stopped
+    # The cache is derived data. An eviction or a restart costs a cache miss,
+    # never correctness, so persistence and disk writes are off.
+    command:
+      [
+        "redis-server",
+        "--save",
+        "",
+        "--appendonly",
+        "no",
+        "--maxmemory",
+        "256mb",
+        "--maxmemory-policy",
+        "allkeys-lru",
+      ]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  api:
+    build:
+      context: .
+    container_name: bid-radar-ai-api
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      # Compose talks to the services by name, not through the host DSN.
+      DATABASE_URL: postgresql://${POSTGRES_USER:-bidradar}:${POSTGRES_PASSWORD:-not-for-production}@db:5432/${POSTGRES_DB:-bidradar}
+      POSTGRES_POOL_MIN_SIZE: ${POSTGRES_POOL_MIN_SIZE:-1}
+      POSTGRES_POOL_MAX_SIZE: ${POSTGRES_POOL_MAX_SIZE:-10}
+
+      REDIS_URL: redis://redis:6379/0
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-3600}
+      API_AUTH_KEY: ${API_AUTH_KEY:-}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-60}
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+
+      BIDS_DB_PATH: /data/bids.db
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-fastembed}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      EMBEDDING_DIMS: ${EMBEDDING_DIMS:-384}
+      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-32}
+      EMBEDDING_CACHE_DIR: /app/.cache/fastembed
+      EMBEDDING_API_BASE_URL: ${EMBEDDING_API_BASE_URL:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_API_MODEL: ${EMBEDDING_API_MODEL:-}
+
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-60}
+      LLM_MAX_ATTEMPTS: ${LLM_MAX_ATTEMPTS:-3}
+      LLM_JSON_MODE: ${LLM_JSON_MODE:-true}
+      LLM_PRICING_JSON: ${LLM_PRICING_JSON:-}
+
+      RERANK_ENABLED: ${RERANK_ENABLED:-true}
+      RERANK_MODEL: ${RERANK_MODEL:-Xenova/ms-marco-MiniLM-L-6-v2}
+      TOP_K_RETRIEVE: ${TOP_K_RETRIEVE:-20}
+      TOP_K_FINAL: ${TOP_K_FINAL:-5}
+      RRF_K: ${RRF_K:-60}
+      CHUNK_SIZE: ${CHUNK_SIZE:-800}
+      CHUNK_OVERLAP: ${CHUNK_OVERLAP:-120}
+
+      AGENT_MAX_ITERATIONS: ${AGENT_MAX_ITERATIONS:-5}
+      AGENT_MAX_TOOL_CALLS: ${AGENT_MAX_TOOL_CALLS:-10}
+      AGENT_TOKEN_BUDGET: ${AGENT_TOKEN_BUDGET:-30000}
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
+
+      TRACE_LOG_PATH: /app/.cache/traces.jsonl
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-}
+    volumes:
+      # Optional read only view of the Bid Radar SQLite data. Set BIDS_DATA_DIR
+      # to an absolute host path when /v1/sync/bids should read the real file.
+      - "${BIDS_DATA_DIR:-./data}:/data:ro"
+      - cache:/app/.cache
+    ports:
+      - "${API_PORT:-8080}:8080"
+
+volumes:
+  pgdata:
+  cache:
