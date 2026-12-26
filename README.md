@@ -8,8 +8,8 @@ encoder, and answers through an OpenAI compatible chat model with validated
 citations.
 
 Milestone 4 adds the operational layer: a psycopg async connection pool, a Redis
-response cache keyed on the corpus and prompt versions, optional API key
-authentication, per-client sliding window rate limiting, a full stack Docker
+response cache keyed on the corpus and prompt versions, optional scoped API key
+authentication, per-tenant sliding window rate limiting, a full stack Docker
 Compose file with a production gunicorn command, and CI that runs the offline
 suite plus a public safety gate.
 
@@ -65,7 +65,7 @@ serving.
 - Offline pytest suite with synthetic Ontario tender fixtures
 - Fixed OR tsquery, bounded qualification agent and read only MCP endpoint (milestone 2)
 - Prompt versioning, JSONL tracing with cost estimation and golden dataset runner (milestone 3)
-- Async connection pool, Redis response cache, API key gate, rate limiting, compose stack and CI (milestone 4)
+- Async connection pool, Redis response cache, scoped tenant auth, per-tenant rate limiting, compose stack and CI (milestone 4)
 
 ## Layout
 
@@ -76,7 +76,7 @@ app/
   embeddings.py   Embedder protocol, fastembed, OpenAI compatible, test embedder
   db.py           psycopg connection pool store, upsert statements, health check
   cache.py        CacheBackend, Redis and in-memory response cache, key builder
-  security.py     API key checks, Redis and in-memory sliding window limiter
+  security.py     scoped credential checks and per-tenant sliding window limiter
   ingest.py       bids.db sync, renderer, document ingestion
   retrieval.py    filter clause, OR tsquery builder, vector and FTS plans, RRF
   reranker.py     cross encoder reranker and null fallback
@@ -91,6 +91,7 @@ Dockerfile        multi-stage image, non-root user, healthcheck, gunicorn
 docker-compose.yml  db, redis and api services
 scripts/check_public_safe.sh  tracked secret and private path gate
 .github/workflows/ci.yml      lint, offline tests, public safety gate
+evals/            golden benchmark and pre-IRAP baseline failure logger
 tests/            offline tests and fixtures
 ```
 
@@ -158,8 +159,13 @@ when present. `.env.example` is the template; it contains placeholders only.
 - ``POSTGRES_POOL_MIN_SIZE``, `POSTGRES_POOL_MAX_SIZE``: default `1`, `10`. Async connection pool bounds
 - ``REDIS_URL``: default empty. When set, the response cache and the rate limiter use Redis. Empty keeps both in process memory
 - ``CACHE_TTL_SECONDS``: default `3600`. Cache entry lifetime. Corpus version bumps invalidate immediately regardless of TTL
-- ``API_AUTH_KEY``: default empty. When set, every `/v1/*` route requires this key as `Authorization: Bearer <key>` or `X-API-Key: <key>`
-- ``RATE_LIMIT_PER_MINUTE``: default `60`. Per-client sliding window limit on `/v1/*`. `0` disables the limiter
+- ``API_AUTH_KEY``: default empty. Legacy single key fallback with all scopes. When set, every `/v1/*` route requires this key as `Authorization: Bearer <key>` or `X-API-Key: <key>`
+- ``API_AUTH_KEYS_JSON``: default empty. Scoped tenant key map. Each key_id maps to `tenant_id`, `tier` and `scopes`
+- ``SUPABASE_JWT_SECRET``: default empty. HS256 secret for Supabase JWT verification
+- ``SUPABASE_JWT_JWKS_URL``: default empty. JWKS URL for Supabase JWT verification (needs PyJWT with crypto support)
+- ``SUPABASE_JWT_AUDIENCE``, ``SUPABASE_JWT_ISSUER``: default empty. Optional JWT claim checks
+- ``SUPABASE_JWT_ALGORITHMS``: default `HS256,RS256,ES256`. Accepted JWT algorithms
+- ``RATE_LIMIT_PER_MINUTE``: default `60`. Per-tenant sliding window limit on `/v1/*` and `/mcp`. `0` disables the limiter
 - ``WEB_CONCURRENCY``: default `2`. gunicorn worker count in the container
 - ``BIDS_DATA_DIR``: default `./data`. Host directory bind mounted read only at `/data` in compose
 - ``MCP_AUTH_TOKEN``: default empty. When set, `/mcp` requires an exact Bearer token
@@ -173,11 +179,12 @@ a semantic model and must not be used for production ranking.
 
 ## API
 
-Interactive docs are at `/docs`. Every `/v1/*` route accepts the optional API
-key and is rate limited per client; `/health` is public and `/mcp` uses
-`MCP_AUTH_TOKEN` instead. A failed key returns `401` with a `WWW-Authenticate`
-header. An exhausted window returns `429` with `Retry-After` and
-`X-RateLimit-Limit` headers.
+Interactive docs are at `/docs`. Every `/v1/*` route and `/mcp` accepts scoped
+tenant credentials and is rate limited per tenant; `/health` is public. The
+legacy `MCP_AUTH_TOKEN` still opens `/mcp` when configured. A failed key returns
+`401` with a `WWW-Authenticate` header, a missing scope returns `403`, and an
+exhausted window returns `429` with `Retry-After` and `X-RateLimit-Limit`
+headers.
 
 ### `GET /health`
 
@@ -367,18 +374,47 @@ The stream endpoint is not cached.
 
 ## Access control
 
-`API_AUTH_KEY` empty leaves the API open, which is the local default. When it is
-set, each `/v1/*` request must send `Authorization: Bearer <key>` or
-`X-API-Key: <key>`. Comparison is constant time, and a blank configured key never
-matches, so a whitespace `API_AUTH_KEY` cannot accidentally unlock the API.
+Auth is enabled when any of `API_AUTH_KEY`, `API_AUTH_KEYS_JSON`,
+`SUPABASE_JWT_SECRET` or `SUPABASE_JWT_JWKS_URL` is set. When all are empty the
+API stays open, which is the local default. Every `/v1/*` request and `/mcp`
+must then present `Authorization: Bearer <token>` or `X-API-Key: <token>`.
 `/health` stays public for healthchecks.
 
-Rate limiting is a sliding window per client. The client id is a SHA-256 prefix
-of the presented key, so two keys behind one IP get separate budgets, and an
-anonymous caller is bucketed by IP. Redis stores the window as a sorted set and
-one Lua script prunes, counts, admits and computes the retry hint in a single
-round trip. Without Redis the same window is kept in process memory. A refused
-request returns `429` with `Retry-After` before retrieval or the model runs.
+Scoped keys live in `API_AUTH_KEYS_JSON`. The top level key is the key_id and is
+also the presented secret unless the entry has its own `key` field. Each entry
+sets `tenant_id`, `tier` and `scopes`. Supported scopes are `query`, `mcp`,
+`ingest` and `agent`, and `*` grants all of them. For example:
+
+```json
+{
+  "br_live_pro_example": {
+    "tenant_id": "acme-construction",
+    "tier": "pro",
+    "scopes": ["query", "mcp"]
+  }
+}
+```
+
+The legacy `API_AUTH_KEY` remains available as a single key fallback with all
+scopes. Supabase JWTs are accepted when `SUPABASE_JWT_SECRET` is set for HS256
+or `SUPABASE_JWT_JWKS_URL` is set for JWKS verification. `SUPABASE_JWT_AUDIENCE`
+and `SUPABASE_JWT_ISSUER` add the matching checks, and
+`SUPABASE_JWT_ALGORITHMS` limits the accepted algorithms. The tenant id comes
+from `tenant_id`, then `org_id`, then `sub`; scopes come from the `scopes`,
+`api_scopes` or `scope` claim and default to `query` when none is present.
+
+A missing or invalid credential returns `401`. A valid credential without the
+scope required by the route returns `403`. Route scopes are `query` for
+`/v1/query` and `/v1/query/stream`, `mcp` for `/mcp`, `ingest` for sync and
+ingest, and `agent` for `/v1/agent/qualify`. A failed key is not rate limited.
+
+Rate limiting is a sliding window per authenticated tenant. All keys for one
+tenant share one budget, and different tenants have isolated windows. Anonymous
+calls are bucketed by IP when auth is disabled. Redis stores the window as a
+sorted set and one Lua script prunes, counts, admits and computes the retry hint
+in a single round trip. Without Redis, or when Redis is unavailable, the same
+window is kept in process memory. A refused request returns `429` with
+`Retry-After` before retrieval or the model runs.
 
 ## Retrieval design
 
@@ -524,13 +560,26 @@ the thresholds passed as `--min-recall5`, `--min-mrr`, `--min-citation-validity`
 and the other `--min-*` flags. The runner upserts the synthetic tender fixtures
 by default; pass `--no-ensure-fixtures` to leave the database untouched.
 
+The pre-IRAP baseline failure logger is separate from the golden benchmark. It
+reads local plain text dumps, runs the unmodified chunker and retrieval pipeline
+with the deterministic offline embedder, and writes a deterministic failure
+taxonomy report:
+
+```bash
+python -m evals.baseline_failure_log --input-dir tests/fixtures/baseline_packet
+```
+
+Private outputs stay under the gitignored `evals/out/`. It does not parse PDFs,
+call a model, or implement WP1 to WP4. See `evals/BENCHMARK.md` for the frozen
+boundary.
+
 ## Tests
 
 ```bash
 pytest -q
 ```
 
-Observed on this machine: `146 passed`, with `ruff check app tests evals`
+Observed on this machine: `159 passed`, with `ruff check app tests evals`
 reporting no findings and `./scripts/check_public_safe.sh` passing. The suite is
 offline by construction:
 
@@ -589,8 +638,9 @@ prompt versioning, request tracing with cost estimation, and the golden dataset
 benchmark. Milestone 4 added the connection pool, the response cache, the access
 gate and rate limiter, the compose stack and CI. What is still open:
 
-- `API_AUTH_KEY` is one shared key per deployment. There are no per-client keys,
-  scopes or rotation. Put an identity aware gateway in front when you need them.
+- `API_AUTH_KEY` remains one shared key per deployment. Use
+  `API_AUTH_KEYS_JSON` or Supabase JWT for per-tenant credentials, scopes and
+  independent rate limit budgets.
 - The in-memory cache and limiter are per process. With `WEB_CONCURRENCY > 1`
   and no Redis, each worker keeps its own windows and its own corpus version, so
   a sync served by one worker does not invalidate another worker's cache. Run

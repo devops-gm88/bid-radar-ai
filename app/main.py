@@ -5,10 +5,10 @@ deterministic embedder and a fake chat model without patching module globals.
 Nothing here connects to Postgres at import time: the pool opens on lifespan
 startup and ``GET /health`` reports the failure instead of crashing the process.
 
-Every ``/v1/*`` route goes through ``api_access``: optional API key
-authentication followed by per-client rate limiting. ``GET /health`` stays
-public so a container healthcheck needs no secret, and ``/mcp`` keeps its own
-``MCP_AUTH_TOKEN``.
+Every ``/v1/*`` route goes through ``api_access``: scoped credential
+authentication followed by per-tenant rate limiting. ``GET /health`` stays
+public so a container healthcheck needs no secret. ``/mcp`` accepts the legacy
+``MCP_AUTH_TOKEN`` or an API credential with the ``mcp`` scope.
 
 Endpoints:
     GET  /health                Postgres and pgvector reachability
@@ -52,7 +52,7 @@ from .llm import (
     build_llm,
     stream_answer,
 )
-from .mcp import build_mcp_router
+from .mcp import bearer_matches, build_mcp_router, mcp_error_response
 from .observability import PROMPT_VERSION, Tracer
 from .reranker import Reranker, build_reranker
 from .retrieval import Filters, HybridRetriever
@@ -69,11 +69,17 @@ from .schemas import (
     Usage,
 )
 from .security import (
+    SCOPE_AGENT,
+    SCOPE_INGEST,
+    SCOPE_MCP,
+    SCOPE_QUERY,
+    ApiAuthenticator,
+    AuthPrincipal,
     RateLimiter,
     build_rate_limiter,
     client_identifier,
     extract_api_key,
-    key_is_valid,
+    tenant_identifier,
 )
 from .tools import ToolRunner
 
@@ -94,6 +100,7 @@ class AppContext:
     tracer: Tracer
     cache: CacheBackend
     rate_limiter: RateLimiter | None
+    authenticator: ApiAuthenticator
 
 
 def sse(event: str, data: Any) -> str:
@@ -106,25 +113,50 @@ def get_context(request: Request) -> AppContext:
     return request.app.state.context
 
 
-async def api_access(request: Request, ctx: AppContext = Depends(get_context)) -> None:
-    """Guard every ``/v1/*`` route: authenticate first, then rate limit.
+_ROUTE_SCOPES = {
+    "/v1/query": SCOPE_QUERY,
+    "/v1/query/stream": SCOPE_QUERY,
+    "/v1/agent/qualify": SCOPE_AGENT,
+    "/v1/sync/bids": SCOPE_INGEST,
+    "/v1/ingest/document": SCOPE_INGEST,
+}
+
+
+async def authenticate_and_limit(
+    request: Request, ctx: AppContext, required_scope: str
+) -> AuthPrincipal | None:
+    """Authenticate, check the route scope, then spend tenant rate budget.
 
     Authentication runs before the limiter so a wrong key cannot burn a client's
     budget. The 429 carries ``Retry-After`` so a well behaved client backs off
     instead of retrying immediately.
     """
+    authenticator = ctx.authenticator
     presented = extract_api_key(request.headers)
-    if ctx.settings.api_auth_key and not key_is_valid(presented, ctx.settings.api_auth_key):
-        raise HTTPException(
-            status_code=401,
-            detail="missing or invalid API key",
-            headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
-        )
+    principal: AuthPrincipal | None = None
+    if authenticator.enabled:
+        principal = authenticator.authenticate(presented)
+        if principal is None:
+            raise HTTPException(
+                status_code=401,
+                detail="missing or invalid API key",
+                headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+            )
+        if required_scope and not principal.has_scope(required_scope):
+            raise HTTPException(
+                status_code=403,
+                detail=f"missing required scope: {required_scope}",
+                headers={"WWW-Authenticate": 'Bearer error="insufficient_scope"'},
+            )
     limiter = ctx.rate_limiter
     if limiter is None:
-        return
+        return principal
     host = request.client.host if request.client else ""
-    decision = await limiter.check(client_identifier(host, presented))
+    if principal is not None:
+        bucket = tenant_identifier(principal.tenant_id)
+    else:
+        bucket = client_identifier(host, presented)
+    decision = await limiter.check(bucket)
     if not decision.allowed:
         raise HTTPException(
             status_code=429,
@@ -135,6 +167,13 @@ async def api_access(request: Request, ctx: AppContext = Depends(get_context)) -
                 "X-RateLimit-Remaining": "0",
             },
         )
+    return principal
+
+
+async def api_access(request: Request, ctx: AppContext = Depends(get_context)) -> None:
+    """Guard every ``/v1/*`` route with the scope mapped to its path."""
+    scope = _ROUTE_SCOPES.get(request.url.path, SCOPE_QUERY)
+    await authenticate_and_limit(request, ctx, scope)
 
 
 def _cached_response(payload: str) -> QueryResponse | None:
@@ -165,6 +204,7 @@ def create_app(
     rate_limiter: RateLimiter | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
+    authenticator = ApiAuthenticator.from_settings(settings)
     if store is None:
         from .db import build_store
 
@@ -250,8 +290,40 @@ def create_app(
         tracer=Tracer.from_settings(settings),
         cache=cache,
         rate_limiter=rate_limiter,
+        authenticator=authenticator,
     )
-    app.include_router(build_mcp_router(tool_runner, settings.mcp_auth_token))
+    async def mcp_guard(request: Request) -> JSONResponse | None:
+        ctx = app.state.context
+        legacy_enforced = bool(ctx.settings.mcp_auth_token)
+        if legacy_enforced and bearer_matches(request, ctx.settings.mcp_auth_token):
+            return None
+        if not ctx.authenticator.enabled:
+            if legacy_enforced:
+                return mcp_error_response(
+                    401,
+                    -32001,
+                    "Unauthorized",
+                    {"WWW-Authenticate": "Bearer"},
+                )
+            return None
+        try:
+            await authenticate_and_limit(request, ctx, SCOPE_MCP)
+        except HTTPException as exc:
+            if exc.status_code == 401:
+                code = -32001
+            elif exc.status_code == 403:
+                code = -32003
+            elif exc.status_code == 429:
+                code = -32029
+            else:
+                code = -32603
+            headers = dict(exc.headers or {})
+            return mcp_error_response(exc.status_code, code, str(exc.detail), headers)
+        return None
+
+    app.include_router(
+        build_mcp_router(tool_runner, settings.mcp_auth_token, guard=mcp_guard)
+    )
 
     @app.get("/health", response_model=HealthResponse, responses={503: {"model": HealthResponse}})
     async def health(ctx: AppContext = Depends(get_context)) -> Any:

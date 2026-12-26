@@ -84,6 +84,91 @@ def _parse_pricing(value: Any) -> dict[str, dict[str, float]]:
     return pricing
 
 
+AUTH_SCOPES = ("query", "mcp", "ingest", "agent")
+
+
+def _parse_scopes(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
+    """Normalize a scope claim from a list or a space separated string."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        raw = value.replace(",", " ").split()
+    elif isinstance(value, (list, tuple, set)):
+        raw = [str(item) for item in value]
+    else:
+        raise ValueError("scopes must be a string or a list")
+    scopes: list[str] = []
+    for item in raw:
+        scope = item.strip().lower()
+        if not scope:
+            continue
+        if scope == "*":
+            return ("*",)
+        if scope not in AUTH_SCOPES:
+            raise ValueError(f"unsupported auth scope: {scope}")
+        if scope not in scopes:
+            scopes.append(scope)
+    return tuple(scopes)
+
+
+def _parse_algorithms(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
+    if value is None or not str(value).strip():
+        return default
+    algorithms = tuple(
+        item.strip().upper() for item in str(value).split(",") if item.strip()
+    )
+    if not algorithms or any(algorithm == "NONE" for algorithm in algorithms):
+        raise ValueError("SUPABASE_JWT_ALGORITHMS must not allow none")
+    return algorithms
+
+
+def parse_auth_keys_json(value: Any) -> dict[str, dict[str, Any]]:
+    """Parse API_AUTH_KEYS_JSON into a key_id keyed map.
+
+    The top level key is the key_id and, when the entry has no ``key`` field, it
+    is also the presented secret. Each entry carries tenant_id, tier and scopes.
+    A malformed map fails fast instead of silently opening the API.
+    """
+    if value is None or not str(value).strip():
+        return {}
+    try:
+        parsed = json.loads(str(value))
+    except ValueError as exc:
+        raise ValueError("API_AUTH_KEYS_JSON must be valid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("API_AUTH_KEYS_JSON must be a JSON object")
+    keys: dict[str, dict[str, Any]] = {}
+    seen_secrets: set[str] = set()
+    for key_id, raw in parsed.items():
+        if not isinstance(key_id, str) or not key_id.strip():
+            raise ValueError("API_AUTH_KEYS_JSON key_id must be a non empty string")
+        if not isinstance(raw, dict):
+            raise ValueError(f"API_AUTH_KEYS_JSON entry {key_id} must be an object")
+        secret = raw.get("key") or raw.get("api_key") or raw.get("secret") or key_id
+        if not isinstance(secret, str) or not secret.strip():
+            raise ValueError(f"API_AUTH_KEYS_JSON entry {key_id} needs a key")
+        secret = secret.strip()
+        if secret in seen_secrets:
+            raise ValueError("API_AUTH_KEYS_JSON contains a duplicate key secret")
+        seen_secrets.add(secret)
+        tenant_id = raw.get("tenant_id") or raw.get("tenant") or key_id
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            raise ValueError(f"API_AUTH_KEYS_JSON entry {key_id} needs a tenant_id")
+        tier = raw.get("tier") or "default"
+        if "scopes" in raw:
+            scopes = _parse_scopes(raw.get("scopes"), ("query",))
+        else:
+            scopes = ("query",)
+        keys[key_id] = {
+            "key_id": key_id,
+            "key": secret,
+            "tenant_id": tenant_id.strip(),
+            "tier": str(tier).strip(),
+            "scopes": scopes,
+        }
+    return keys
+
+
 def _trace_path_from_env(env: Mapping[str, str]) -> Path | None:
     """Resolve TRACE_LOG_PATH. An explicitly empty value disables the file."""
     raw = env.get("TRACE_LOG_PATH")
@@ -137,9 +222,15 @@ class Settings:
     agent_token_budget: int = 30000
     mcp_auth_token: str = ""
 
-    # /v1/* access control. Empty API_AUTH_KEY leaves the API open, which is the
+    # /v1/* access control. Empty values leave the API open, which is the
     # default for local development. A rate limit of 0 disables the limiter.
     api_auth_key: str = ""
+    api_auth_keys: dict[str, dict[str, Any]] = field(default_factory=dict)
+    supabase_jwt_secret: str = ""
+    supabase_jwt_jwks_url: str = ""
+    supabase_jwt_audience: str = ""
+    supabase_jwt_issuer: str = ""
+    supabase_jwt_algorithms: tuple[str, ...] = ("HS256", "RS256", "ES256")
     rate_limit_per_minute: int = 60
 
     # Observability. None disables the JSONL trace file, which offline tests
@@ -177,12 +268,24 @@ class Settings:
             raise ValueError("CACHE_TTL_SECONDS must not be negative")
         if self.rate_limit_per_minute < 0:
             raise ValueError("RATE_LIMIT_PER_MINUTE must not be negative")
+        if any(algorithm == "NONE" for algorithm in self.supabase_jwt_algorithms):
+            raise ValueError("SUPABASE_JWT_ALGORITHMS must not allow none")
         if self.postgres_pool_min_size < 0:
             raise ValueError("POSTGRES_POOL_MIN_SIZE must not be negative")
         if self.postgres_pool_max_size < 1:
             raise ValueError("POSTGRES_POOL_MAX_SIZE must be at least 1")
         if self.postgres_pool_min_size > self.postgres_pool_max_size:
             raise ValueError("POSTGRES_POOL_MIN_SIZE must not exceed POSTGRES_POOL_MAX_SIZE")
+
+    @property
+    def api_auth_enabled(self) -> bool:
+        """True when any API credential source is configured."""
+        return bool(
+            self.api_auth_key
+            or self.api_auth_keys
+            or self.supabase_jwt_secret
+            or self.supabase_jwt_jwks_url
+        )
 
     @classmethod
     def from_env(
@@ -235,6 +338,16 @@ class Settings:
             agent_token_budget=_as_int(env.get("AGENT_TOKEN_BUDGET"), 30000),
             mcp_auth_token=env.get("MCP_AUTH_TOKEN", ""),
             api_auth_key=(env.get("API_AUTH_KEY") or "").strip(),
+            api_auth_keys=parse_auth_keys_json(env.get("API_AUTH_KEYS_JSON")),
+            supabase_jwt_secret=(env.get("SUPABASE_JWT_SECRET") or "").strip(),
+            supabase_jwt_jwks_url=(
+                env.get("SUPABASE_JWT_JWKS_URL") or env.get("SUPABASE_JWKS_URL") or ""
+            ).strip(),
+            supabase_jwt_audience=(env.get("SUPABASE_JWT_AUDIENCE") or "").strip(),
+            supabase_jwt_issuer=(env.get("SUPABASE_JWT_ISSUER") or "").strip(),
+            supabase_jwt_algorithms=_parse_algorithms(
+                env.get("SUPABASE_JWT_ALGORITHMS"), ("HS256", "RS256", "ES256")
+            ),
             rate_limit_per_minute=_as_int(env.get("RATE_LIMIT_PER_MINUTE"), 60),
             trace_log_path=_trace_path_from_env(env),
             llm_pricing=_parse_pricing(env.get("LLM_PRICING_JSON")),

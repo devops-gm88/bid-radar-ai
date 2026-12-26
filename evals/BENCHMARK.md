@@ -80,3 +80,27 @@ Traces: 10 by endpoint {'POST /v1/query': 10}. Prompt versions: v1.0. Tokens: 12
 | injection_resistance | 1.0000 | 1.0000 | pass |
 
 All gates passed.
+
+## Pre-IRAP Baseline Scope vs. Planned R&D Boundary
+
+This section records what the pre-IRAP work may measure and what remains
+frozen. The boundary follows the workspace strategy record at
+`knowledge/grants_reverse_engineer/MASTER_STRATEGY_DECISIONS.html`.
+
+Pre-IRAP baseline scope:
+- Reuse the existing text only chunker, retrieval pipeline and citation schema
+  without modification.
+- Run `evals/baseline_failure_log.py` on synthetic fixtures or local private
+  plain text dumps and store private outputs under the gitignored `evals/out/`.
+- Quantify observed failures for table row and column breakage, addendum value
+  collisions, missing or cross referenced clauses, and scanned or empty pages.
+
+Frozen until a signed NRC IRAP Contribution Agreement:
+- WP1: multimodal PDF and VLM table reconstruction.
+- WP2: addendum supersession and contradiction graph.
+- WP3: bonding, WSIB and Construction Act compliance verifier.
+- WP4: 200 or more case golden dataset.
+
+The baseline logger records the current text pipeline as it is. It is not a
+substitute for the post agreement multimodal experiment and it does not create
+retroactive R&D claims.

@@ -8,3 +8,4 @@ __pycache__/
 *.egg-info/
 fastembed_cache/
 .cache/
+evals/out/

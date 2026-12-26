@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import secrets
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -32,16 +33,36 @@ def _rpc_error(request_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
-def _authorized(request: Request, token: str) -> bool:
+def bearer_matches(request: Request, token: str) -> bool:
+    """True when the request carries the exact legacy MCP bearer token."""
     if not token:
-        # No token configured means local development. The service is expected
-        # to bind to loopback in that mode.
-        return True
+        return False
     header = request.headers.get("authorization", "")
     scheme, _, value = header.partition(" ")
     if scheme.lower() != "bearer":
         return False
     return secrets.compare_digest(value.strip(), token)
+
+
+def mcp_error_response(
+    status_code: int,
+    code: int,
+    message: str,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content=_rpc_error(None, code, message),
+        headers=headers,
+    )
+
+
+def _authorized(request: Request, token: str) -> bool:
+    if not token:
+        # No token configured means local development. The service is expected
+        # to bind to loopback in that mode.
+        return True
+    return bearer_matches(request, token)
 
 
 def _tool_list() -> list[dict[str, Any]]:
@@ -59,10 +80,20 @@ def _tool_list() -> list[dict[str, Any]]:
     return tools
 
 
+McpGuard = Callable[[Request], Awaitable[JSONResponse | None]]
+
+
 async def handle_mcp_request(
-    request: Request, runner: ToolRunner, auth_token: str = ""
+    request: Request,
+    runner: ToolRunner,
+    auth_token: str = "",
+    guard: McpGuard | None = None,
 ) -> Response:
-    if not _authorized(request, auth_token):
+    if guard is not None:
+        failure = await guard(request)
+        if failure is not None:
+            return failure
+    elif not _authorized(request, auth_token):
         return JSONResponse(
             status_code=401,
             content=_rpc_error(None, -32001, "Unauthorized"),
@@ -122,11 +153,16 @@ async def handle_mcp_request(
     return JSONResponse(status_code=200, content={"jsonrpc": "2.0", "id": request_id, "result": result})
 
 
-def build_mcp_router(runner: ToolRunner, auth_token: str = "") -> APIRouter:
+def build_mcp_router(
+    runner: ToolRunner,
+    auth_token: str = "",
+    *,
+    guard: McpGuard | None = None,
+) -> APIRouter:
     router = APIRouter(tags=["mcp"])
 
     @router.post("/mcp")
     async def mcp_endpoint(request: Request) -> Response:
-        return await handle_mcp_request(request, runner, auth_token)
+        return await handle_mcp_request(request, runner, auth_token, guard)
 
     return router

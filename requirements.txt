@@ -4,6 +4,7 @@ pydantic>=2.7
 psycopg[binary]>=3.2
 psycopg_pool>=3.2
 redis>=5.0
+PyJWT[crypto]>=2.8
 python-multipart>=0.0.9
 gunicorn>=22.0
 openai>=1.40

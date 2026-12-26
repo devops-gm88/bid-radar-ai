@@ -1,0 +1,24 @@
+# Addendum No. 1 to RFQ-SYN-001
+## Watermain Replacement on Synthetic Avenue
+
+This addendum forms part of the contract documents and must be acknowledged in
+the bid submission.
+
+## Revision 1. Closing date
+
+The closing date is changed to 21 January 2027 at 14:00 Eastern Time.
+
+## Revision 2. Schedule of Quantities
+
+The revised quantity for Item 1 is 1950 m of 300 mm ductile iron watermain. All
+other quantities and unit prices remain unchanged.
+
+| Item | Description | Quantity | Unit | Unit price |
+| 1 | Supply and install 300 mm ductile iron watermain including revised trench excavation and bedding on Synthetic Avenue | 1950 | m | $210.00 |
+
+## Revision 3. Specification clause
+
+CSI Section 33 11 00 is replaced by Section 33 11 16 for the watermain
+specification. Bidders must price the revised specification.
+
+Page 1 of 1

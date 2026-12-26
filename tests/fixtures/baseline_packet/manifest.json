@@ -1,0 +1,80 @@
+{
+  "name": "synthetic_baseline_packet",
+  "description": "Public safe synthetic tender packet for the pre-IRAP baseline failure logger.",
+  "addendum_pairs": [
+    {
+      "base": "RFQ-SYN-001.txt",
+      "addendum": "RFQ-SYN-001-addendum-1.txt"
+    }
+  ],
+  "conflict_probes": [
+    {
+      "id": "closing-date-collision",
+      "query": "closing date submission deadline addendum",
+      "conflict_terms": [
+        {
+          "document": "RFQ-SYN-001.txt",
+          "terms": ["14 January 2027"]
+        },
+        {
+          "document": "RFQ-SYN-001-addendum-1.txt",
+          "terms": ["21 January 2027"]
+        }
+      ]
+    },
+    {
+      "id": "quantity-collision",
+      "query": "schedule of quantities watermain quantity revised",
+      "conflict_terms": [
+        {
+          "document": "RFQ-SYN-001.txt",
+          "terms": ["1850"]
+        },
+        {
+          "document": "RFQ-SYN-001-addendum-1.txt",
+          "terms": ["1950"]
+        }
+      ]
+    },
+    {
+      "id": "csi-clause-collision",
+      "query": "CSI section watermain specification clause",
+      "conflict_terms": [
+        {
+          "document": "RFQ-SYN-001.txt",
+          "terms": ["CSI Section 33 11 00"]
+        },
+        {
+          "document": "RFQ-SYN-001-addendum-1.txt",
+          "terms": ["Section 33 11 16"]
+        }
+      ]
+    }
+  ],
+  "clause_probes": [
+    {
+      "id": "bonding",
+      "query": "bid bond bid security requirement",
+      "terms": ["bid bond", "bid security", "bonding", "surety"],
+      "expected": "absent"
+    },
+    {
+      "id": "wsib",
+      "query": "WSIB Workplace Safety and Insurance Board clearance",
+      "terms": ["wsib", "workplace safety and insurance"],
+      "expected": "absent"
+    },
+    {
+      "id": "cgl",
+      "query": "commercial general liability insurance coverage",
+      "terms": ["cgl", "commercial general liability", "general liability"],
+      "expected": "present"
+    },
+    {
+      "id": "construction-act-holdback",
+      "query": "Construction Act holdback lien",
+      "terms": ["construction act", "holdback", "lien"],
+      "expected": "absent"
+    }
+  ]
+}
